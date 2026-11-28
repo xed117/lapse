@@ -28,7 +28,16 @@
 #include <iostream>
 
 static std::string in_quotes(const std::string& s) {
+#ifdef _WIN32
     return "\"" + s + "\"";
+#else
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    return out + "'";
+#endif
 }
 
 // True when the model file is English-only, judged by its name ending in ".en" before the extension, ggml-base.en.bin.
@@ -39,9 +48,62 @@ static bool english_only(const std::string& model) {
 
 // The whole "-dtw <value>" piece of the command line, or the empty string when DTW is unset.
 // whisper-cli takes a preset name here (tiny, base.en, large.v3.turbo...), we hand it over as given.
+// Upstream sniffs the preset out of the model file name instead; the fork keeps the caller's
+// explicit --dtw choice, so that name sniffer would sit unused and is left out.
 static std::string dtw_argument(const std::optional<std::string>& dtw) {
     if (!dtw || dtw->empty()) return "";
     return " -dtw " + in_quotes(*dtw);
+}
+
+// Upstream's review fix: the Unicode ranges holding punctuation and symbols, so the
+// letter test below can tell real word text apart from them in any script, not just ASCII.
+static const unsigned not_letters[][2] = {
+    {0x80, 0xBF}, {0xD7, 0xD7}, {0xF7, 0xF7}, {0x60C, 0x60C}, {0x61B, 0x61F}, {0x964, 0x965},
+    {0x2000, 0x2BFF}, {0x3000, 0x303F}, {0xFE10, 0xFE6F}, {0xFF00, 0xFF0F}, {0xFF1A, 0xFF20},
+    {0xFF3B, 0xFF40}, {0xFF5B, 0xFF65}, {0x1F000, 0x1FAFF},
+};
+
+// Upstream's review fix: a token is a word when it holds a letter of any script, replacing
+// the fork's coarse "isalnum or any high byte" test that also accepted stray non-Latin punctuation.
+static bool has_letter(const std::string& text) {
+    for (size_t i = 0; i < text.size(); i++) {
+        unsigned char c = text[i];
+        if (c < 0x80) {
+            if (isalnum(c)) return true;
+            continue;
+        }
+
+        int extra = c >= 0xF8 ? 0 : c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (!extra || i + extra >= text.size()) continue;
+        unsigned code = c & (0x3F >> extra);
+        bool whole = true;
+        for (int k = 1; k <= extra; k++) {
+            unsigned char next = text[i + k];
+            if ((next & 0xC0) != 0x80) whole = false;
+            code = code << 6 | (next & 0x3F);
+        }
+        if (!whole) continue;
+        i += extra;
+
+        bool symbol = false;
+        for (auto& range : not_letters)
+            if (code >= range[0] && code <= range[1]) symbol = true;
+        if (!symbol) return true;
+    }
+    return false;
+}
+
+// Upstream's review fix: the quote that ends a JSON string, skipping the ones escaped
+// with backslashes, which used to cut words containing a quotation mark in half.
+static size_t closing_quote(const std::string& json, size_t from) {
+    size_t end = from;
+    while ((end = json.find('"', end)) != std::string::npos) {
+        size_t slashes = 0;
+        while (end - slashes > from && json[end - slashes - 1] == '\\') slashes++;
+        if (slashes % 2 == 0) break;
+        end++;
+    }
+    return end;
 }
 
 // Read the whole number written after key inside json[from, upto), -1 when the key is missing or out of range.
@@ -90,40 +152,57 @@ std::vector<int> spoken_words(const std::string& wav, const std::string& model, 
     // Each token of the transcription carries its own moment: t_dtw in centiseconds, only meaningful when DTW
     // ran, and offsets.from in milliseconds, which -ojf writes out either way. We read the one that matches how
     // we ran whisper-cli, and never let a lookup cross into the token that follows.
-    std::vector<int> words;
+    // Upstream's review fix also holds back the words of bracketed labels, [APPLAUSE] and the like,
+    // so they are not timed as speech while the label is still open.
+    std::vector<int> words, held;
+    bool label = false;
     size_t at = 0;
     size_t prev_end = 0;
     while ((at = json.find("\"text\": \"", at)) != std::string::npos) {
         size_t text_at = at;
         at += 9;
-        size_t end = json.find('"', at);
+        size_t end = closing_quote(json, at);
+        if (end == std::string::npos) break;
         std::string text = json.substr(at, end - at);
-        size_t stop = json.find("\"text\": \"", end);
-        if (stop == std::string::npos) stop = json.size();
+        size_t next = json.find("\"text\": \"", end);
 
-        // isalnum is C-locale ASCII-only: every byte of a UTF-8 CJK, Cyrillic or
-        // Arabic character is >= 0x80 and would be judged "not a word", silently
-        // dropping an entire non-Latin transcription. Treat any such high byte as
-        // word text so a language-agnostic engine keeps words in any language.
-        bool word = text.rfind("[_", 0) != 0 && text.rfind("<|", 0) != 0 &&
-                    std::any_of(text.begin(), text.end(), [](unsigned char c) { return isalnum(c) || c >= 0x80; });
-        if (!word) { prev_end = end; continue; }
-
+        // The moment this token belongs to, read the way we ran whisper-cli: t_dtw in centiseconds when
+        // DTW ran, looked up only inside this token's own entry, and offsets.from when it did not, which
+        // -ojf writes ahead of the text, so it is searched backwards from the text and never allowed to
+        // reuse the block of the token before it.
+        long when = -1;
         if (dtw_on) {
+            size_t stop = (next == std::string::npos) ? json.size() : next;
             long centis = json_number(json, "\"t_dtw\": ", end, stop);
-            if (centis >= 0) words.push_back((int)(centis * 10));
+            if (centis >= 0) when = centis * 10;
         } else {
-            // -ojf writes a segment's offsets ahead of its text, so the token's own moment lies backwards
-            // from it. Searching forwards instead lands on the offsets of the token that follows, which
-            // shifts every word by a whole segment and drops the last one off the end.
             size_t offsets = json.rfind("\"offsets\"", text_at);
             if (offsets != std::string::npos && offsets < prev_end) offsets = std::string::npos;
-            if (offsets == std::string::npos) { prev_end = end; continue; }
-            long millis = json_number(json, "\"from\": ", offsets, text_at);
-            if (millis >= 0) words.push_back((int)millis);
+            if (offsets != std::string::npos) when = json_number(json, "\"from\": ", offsets, text_at);
         }
         prev_end = end;
+
+        // Upstream's review fix: a token carrying no moment of its own ends the run it belongs to, so
+        // the words held back for an unclosed label join the list and the label state starts over.
+        if (when < 0) {
+            words.insert(words.end(), held.begin(), held.end());
+            held.clear();
+            label = false;
+            continue;
+        }
+        if (text.rfind("[_", 0) == 0 || text.rfind("<|", 0) == 0) continue;
+
+        // Upstream's review fix: only text holding a letter of any script is a word, which keeps CJK,
+        // Cyrillic and Arabic words that the C-locale isalnum would have dropped while still rejecting
+        // punctuation-only tokens, and words inside a bracketed label are held back rather than timed.
+        if (text.find_first_of("[(") != std::string::npos) label = true;
+        if (has_letter(text)) (label ? held : words).push_back((int)when);
+        if (label && text.find_first_of("])") != std::string::npos) {
+            label = false;
+            held.clear();
+        }
     }
+    words.insert(words.end(), held.begin(), held.end());
     std::sort(words.begin(), words.end());
     return words;
 }
