@@ -672,11 +672,31 @@ static std::vector<float> analyse(const std::vector<int16_t>& pcm, bool silero) 
 }
 
 
+// Which mix a layout can actually deliver. The centre channel and the front pair are
+// not in every layout, and a file can change layout part way through, so a mix that
+// cannot be built from the layout it is about to be handed falls back to the one mix
+// that always can: the plain downmix.
+static int mix_kind(int want, const AVChannelLayout* layout) {
+    if (want == 0 && av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_CENTER) < 0) return 1;
+    if (want == 2 && (av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_LEFT) < 0 ||
+                      av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_RIGHT) < 0)) return 1;
+    return want;
+}
+
+static void mix_channels(const AVChannelLayout* layout, int* centre, int* left, int* right) {
+    *centre = av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_CENTER);
+    *left   = av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_LEFT);
+    *right  = av_channel_layout_index_from_channel(layout, AV_CHAN_FRONT_RIGHT);
+}
+
 // swr resamples every channel it is handed before it mixes them, so the centre
-// or the front pair go in on their own. picked has to outlive the context
-static SwrContext* open_mix(const AVCodecContext* dec, int kind, int centre, int left, int right, int* picked) {
+// or the front pair go in on their own. picked has to outlive the context. The input
+// format comes from the frame being fed in, not from the codec context: a decoder will
+// happily hand back frames whose layout, sample format or rate differ from the one it
+// was opened with, and a context is under no obligation to have noticed
+static SwrContext* open_mix(const AVChannelLayout* layout, int in_format, int in_rate, int kind, int centre, int left, int right, int* picked) {
     AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-    AVChannelLayout in = dec->ch_layout;
+    AVChannelLayout in = *layout;
     if (in.nb_channels <= 0) return nullptr;
 
     int used = (kind == 0) ? 1 : 2;
@@ -692,21 +712,27 @@ static SwrContext* open_mix(const AVCodecContext* dec, int kind, int centre, int
 
     SwrContext* swr = nullptr;
     if (swr_alloc_set_opts2(&swr, &mono, AV_SAMPLE_FMT_S16, RATE,
-                            &in, dec->sample_fmt, dec->sample_rate, 0, nullptr) < 0)
+                            &in, (AVSampleFormat)in_format, in_rate, 0, nullptr) < 0)
         return nullptr;
 
     av_opt_set_int(swr, "filter_size", 16, 0);
     av_opt_set_int(swr, "phase_shift", 8, 0);
 
     if (kind != 1) {
-        AVChannelLayout layout;
-        av_channel_layout_default(&layout, used);
+        AVChannelLayout wanted;
+        av_channel_layout_default(&wanted, used);
         std::vector<double> matrix(in.nb_channels, 0.0);
         for (int i = 0; i < used; i++) matrix[i] = 1.0 / used;
 
+        // the mapping has one entry per input channel, and swr reads every one of them
+        // whatever the mix uses, so the channels the mix does not want are dropped on
+        // purpose rather than left to whatever was on the stack past a two slot array
+        std::vector<int> map(in.nb_channels, -1);
+        for (int i = 0; i < used; i++) map[i] = picked[i];
+
         // uch is what FFmpeg 5 calls uchl
-        bool set = av_opt_set_chlayout(swr, "uchl", &layout, 0) >= 0 || av_opt_set_int(swr, "uch", used, 0) >= 0;
-        if (!set || swr_set_channel_mapping(swr, picked) < 0 || swr_set_matrix(swr, matrix.data(), in.nb_channels) < 0) {
+        bool set = av_opt_set_chlayout(swr, "uchl", &wanted, 0) >= 0 || av_opt_set_int(swr, "uch", used, 0) >= 0;
+        if (!set || swr_set_channel_mapping(swr, map.data()) < 0 || swr_set_matrix(swr, matrix.data(), in.nb_channels) < 0) {
             swr_free(&swr);
             return nullptr;
         }
@@ -734,7 +760,6 @@ static void pour(SwrContext* swr, const AVFrame* frame, std::vector<int16_t>& in
 
 
 static std::vector<int16_t> decode_range(const std::string& path, int stream_index, int mix,
-                                         int centre, int left, int right,
                                          int64_t from_ms, int64_t to_ms) {
     std::vector<int16_t> pcm;
     AVFormatContext* fmt = nullptr;
@@ -745,9 +770,17 @@ static std::vector<int16_t> decode_range(const std::string& path, int stream_ind
     AVCodecContext* dec = open_audio_decoder(fmt, stream_index);
     if (!dec) { avformat_close_input(&fmt); return pcm; }
 
+    // the layout we believe the frames carry, which starts out as the one the decoder was
+    // opened with and is corrected from the frames themselves as they arrive
+    AVChannelLayout current = {};
+    if (av_channel_layout_copy(&current, &dec->ch_layout) < 0) { avcodec_free_context(&dec); avformat_close_input(&fmt); return pcm; }
+
+    int centre = -1, left = -1, right = -1;
+    mix_channels(&current, &centre, &left, &right);
+
     int picked[2];
-    SwrContext* swr = open_mix(dec, mix, centre, left, right, picked);
-    if (!swr) { avcodec_free_context(&dec); avformat_close_input(&fmt); return pcm; }
+    SwrContext* swr = open_mix(&current, dec->sample_fmt, dec->sample_rate, mix_kind(mix, &current), centre, left, right, picked);
+    if (!swr) { av_channel_layout_uninit(&current); avcodec_free_context(&dec); avformat_close_input(&fmt); return pcm; }
 
     keep_only(fmt, stream_index);
 
@@ -769,7 +802,7 @@ static std::vector<int16_t> decode_range(const std::string& path, int stream_ind
     std::vector<int16_t> scratch;
     bool started = false;
     bool done = false;
-    int channels = dec->ch_layout.nb_channels, rate = dec->sample_rate, format = dec->sample_fmt;
+    int rate = dec->sample_rate, format = dec->sample_fmt;
 
     auto drain = [&]() {
         while (!done) {
@@ -783,14 +816,18 @@ static std::vector<int16_t> decode_range(const std::string& path, int stream_ind
             if (at >= 0 && at >= (double)to_ms) { done = true; av_frame_unref(frame); break; }
 
             // a TV recording drops from 5.1 to stereo for the adverts, and swr
-            // would go on reading channels the frame no longer has
-            if (frame->ch_layout.nb_channels != channels || frame->sample_rate != rate || frame->format != format) {
-                channels = frame->ch_layout.nb_channels;
+            // would go on reading channels the frame no longer has. The frame is the only
+            // thing here that states what it holds: the codec context is under no obligation
+            // to have noticed the stream changed underneath it, so the converter is rebuilt
+            // from the frame and the channels the mix wants are looked up all over again
+            if (av_channel_layout_compare(&frame->ch_layout, &current) || frame->sample_rate != rate || frame->format != format) {
+                if (av_channel_layout_copy(&current, &frame->ch_layout) < 0) { done = true; av_frame_unref(frame); break; }
                 rate = frame->sample_rate;
                 format = frame->format;
+                mix_channels(&current, &centre, &left, &right);
                 swr_free(&swr);
-                swr = open_mix(dec, mix, centre, left, right, picked);
-                if (!swr) swr = open_mix(dec, 1, -1, -1, -1, picked);
+                swr = open_mix(&current, format, rate, mix_kind(mix, &current), centre, left, right, picked);
+                if (!swr) swr = open_mix(&current, format, rate, 1, -1, -1, -1, picked);
             }
 
             scratch.clear();
@@ -837,13 +874,16 @@ static std::vector<int16_t> decode_range(const std::string& path, int stream_ind
     av_frame_free(&frame);
     av_packet_free(&packet);
     swr_free(&swr);
+    av_channel_layout_uninit(&current);
     avcodec_free_context(&dec);
     avformat_close_input(&fmt);
     return pcm;
 }
 
-bool audio_to_wav(const char* path, int stream_index, const std::string& wav) {
-    std::vector<int16_t> pcm = decode_range(path, stream_index, 1, -1, -1, -1, 0, MAX_TIME_MS);
+// whisper hears the same mix the speech detector did, or it goes deaf on the
+// channel the dialogue is actually on. A negative mix falls back to the plain downmix
+bool audio_to_wav(const char* path, int stream_index, const std::string& wav, int mix) {
+    std::vector<int16_t> pcm = decode_range(path, stream_index, mix < 0 ? 1 : mix, 0, MAX_TIME_MS);
     std::ofstream out(wav, std::ios::binary);
     if (pcm.empty() || !out) return false;
 
@@ -859,14 +899,13 @@ bool audio_to_wav(const char* path, int stream_index, const std::string& wav) {
     return (bool)out;
 }
 
-std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx, int audio_stream_index, int windows, double* coverage) {
+std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx, int audio_stream_index, int windows, double* coverage, int* mix_out) {
     (void)windows;
     bool silero = silero_open();
     if (coverage) *coverage = 1.0;
 
-    int centre = av_channel_layout_index_from_channel(&dec_ctx->ch_layout, AV_CHAN_FRONT_CENTER);
-    int left   = av_channel_layout_index_from_channel(&dec_ctx->ch_layout, AV_CHAN_FRONT_LEFT);
-    int right  = av_channel_layout_index_from_channel(&dec_ctx->ch_layout, AV_CHAN_FRONT_RIGHT);
+    int centre = -1, left = -1, right = -1;
+    mix_channels(&dec_ctx->ch_layout, &centre, &left, &right);
 
     std::vector<int> mixes;
     if (centre >= 0 && dec_ctx->ch_layout.nb_channels > 2) mixes.push_back(0);
@@ -884,7 +923,7 @@ std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx,
         std::vector<std::thread> probes;
         for (size_t m = 0; m < mixes.size(); m++) {
             probes.emplace_back([&, m]() {
-                std::vector<int16_t> part = decode_range(path, audio_stream_index, mixes[m], centre, left, right,
+                std::vector<int16_t> part = decode_range(path, audio_stream_index, mixes[m],
                                                          probe_at, probe_at + PROBE_MS);
                 std::vector<float> got = analyse(part, silero);
                 if (got.empty() && silero) got = analyse(part, false);
@@ -902,6 +941,9 @@ std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx,
             if (scores[m] > best) { best = scores[m]; winner = mixes[m]; }
         }
     }
+
+    // whoever asked for the profile hears whisper through the same ears
+    if (mix_out) *mix_out = winner;
 
     int pieces = (int)(((int64_t)duration_ms + PIECE_MS - 1) / PIECE_MS);
     if (pieces < 1) pieces = 1;
@@ -922,7 +964,7 @@ std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx,
             int j = next_piece++;
             if (j >= pieces) return;
             std::vector<int16_t> pcm = decode_range(path, audio_stream_index, winner,
-                                                    centre, left, right, j * PIECE_MS, ends_at(j));
+                                                    j * PIECE_MS, ends_at(j));
             parts[j] = analyse(pcm, silero);
             progress("Listening to the audio", ++finished, pieces);
         }
@@ -940,7 +982,7 @@ std::vector<float> speech_profile(AVFormatContext* fmt, AVCodecContext* dec_ctx,
         say() << "A piece came back with nothing, running it again on libfvad\n";
         for (int j = 0; j < pieces; ++j) {
             if (!parts[j].empty()) continue;
-            parts[j] = analyse(decode_range(path, audio_stream_index, winner, centre, left, right,
+            parts[j] = analyse(decode_range(path, audio_stream_index, winner,
                                             j * PIECE_MS, ends_at(j)), false);
         }
     }

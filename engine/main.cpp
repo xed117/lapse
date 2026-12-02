@@ -209,15 +209,20 @@ static std::filesystem::path cache_path(const std::string& video, int track, boo
     return dir / name;
 }
 
-static bool load_spans(const std::filesystem::path& path, std::vector<std::pair<int,int>>& spans, std::vector<float>& weights, double& coverage, size_t least = 20) {
+// lapse4 records which channel mix the speech was found in, so whisper can be handed the
+// same one instead of whatever the default happens to be. Lists written before the two
+// were tied together are read as stale and listened to again
+static bool load_spans(const std::filesystem::path& path, std::vector<std::pair<int,int>>& spans, std::vector<float>& weights, double& coverage, int* mix = nullptr, size_t least = 20) {
     std::ifstream in(path);
     if (!in) return false;
 
     std::string tag;
     double heard = 0;
-    in >> tag >> heard;
-    if (tag != "lapse3" || heard < 1.0) return false;
+    int which = -1;
+    in >> tag >> heard >> which;
+    if (tag != "lapse4" || heard < 1.0) return false;
     coverage = heard;
+    if (mix) *mix = which;
 
     int start, end;
     float weight;
@@ -237,14 +242,14 @@ static bool load_spans(const std::filesystem::path& path, std::vector<std::pair<
     return true;
 }
 
-static void save_spans(const std::filesystem::path& path, const std::vector<std::pair<int,int>>& spans, const std::vector<float>& weights, double coverage) {
+static void save_spans(const std::filesystem::path& path, const std::vector<std::pair<int,int>>& spans, const std::vector<float>& weights, double coverage, int mix = -1) {
     std::filesystem::path partial = path;
     partial += ".tmp";
 
     std::ofstream out(partial);
     if (!out) return;
 
-    out << "lapse3 " << coverage << '\n';
+    out << "lapse4 " << coverage << ' ' << mix << '\n';
     for (int i = 0; i < (int)spans.size(); i++)
         out << spans[i].first << ' ' << spans[i].second << ' ' << (i < (int)weights.size() ? weights[i] : 1.0f) << '\n';
 
@@ -283,10 +288,13 @@ static bool looks_like_language(const std::string& s) {
     return true;
 }
 
-static std::vector<int> heard_words(const std::string& video, int stream, const std::filesystem::path& cache, const std::string& model, const std::optional<std::string>& lang, const std::optional<std::string>& dtw) {
+static std::vector<int> heard_words(const std::string& video, int stream, const std::filesystem::path& cache, const std::string& model, const std::optional<std::string>& lang, const std::optional<std::string>& dtw, int mix) {
     // The language changes which words whisper hears and dtw the timestamps it gives them, so both join the cache key.
+    // The mix does too, since the same film heard through the centre channel rather than the
+    // downmix is a different set of words, and it has to be the set the speech was measured from
     std::filesystem::path saved = cache.empty() ? cache : std::filesystem::path(cache.string() + "." + std::filesystem::path(model).stem().string() +
-        (lang && !lang->empty() ? "." + *lang : std::string()) + (dtw && !dtw->empty() ? "." + *dtw : std::string()) + ".words");
+        (lang && !lang->empty() ? "." + *lang : std::string()) + (dtw && !dtw->empty() ? "." + *dtw : std::string()) +
+        ".mix" + std::to_string(mix) + ".words");
     std::vector<int> words;
     std::ifstream in(saved);
     int w;
@@ -295,7 +303,7 @@ static std::vector<int> heard_words(const std::string& video, int stream, const 
 
     std::error_code ec;
     std::string wav = (std::filesystem::temp_directory_path() / ("lapse-" + std::to_string(std::hash<std::string>()(video)) + ".wav")).string();
-    if (audio_to_wav(video.c_str(), stream, wav)) words = spoken_words(wav, model, lang, dtw);
+    if (audio_to_wav(video.c_str(), stream, wav, mix)) words = spoken_words(wav, model, lang, dtw);
     std::filesystem::remove(wav, ec);
 
     if (!saved.empty() && !words.empty()) {
@@ -581,8 +589,9 @@ static std::vector<std::pair<int,int>> speech_of(const std::string& path, int au
     std::vector<std::pair<int,int>> spans;
     std::vector<float> weights;
     double coverage = 1.0;
+    int mix = -1;
     std::filesystem::path cache = use_cache ? cache_path(path, audio_track) : std::filesystem::path{};
-    if (!cache.empty() && load_spans(cache, spans, weights, coverage)) return spans;
+    if (!cache.empty() && load_spans(cache, spans, weights, coverage, &mix)) return spans;
 
     Media media;
     media.file = open_file(path.c_str());
@@ -591,8 +600,8 @@ static std::vector<std::pair<int,int>> speech_of(const std::string& path, int au
     media.audio = open_audio_decoder(media.file, stream);
     if (!media.audio) return {};
 
-    std::tie(spans, weights) = reference_spans(speech_profile(media.file, media.audio, stream, 0, &coverage));
-    if (!cache.empty() && !spans.empty()) save_spans(cache, spans, weights, coverage);
+    std::tie(spans, weights) = reference_spans(speech_profile(media.file, media.audio, stream, 0, &coverage, &mix));
+    if (!cache.empty() && !spans.empty()) save_spans(cache, spans, weights, coverage, mix);
     return spans;
 }
 
@@ -606,7 +615,7 @@ static std::vector<std::pair<int,int>> embedded_timings(AVFormatContext* file, c
     std::vector<float> unused;
     double whole = 1.0;
     std::filesystem::path cache = use_cache ? cache_path(path, sub_track, true) : std::filesystem::path{};
-    if (!cache.empty() && load_spans(cache, spans, unused, whole, 0)) {
+    if (!cache.empty() && load_spans(cache, spans, unused, whole, nullptr, 0)) {
         if (spans.empty()) say() << "The subtitle tracks inside were no use last time, going by the audio\n";
         else say() << "Reusing the subtitle track we read last time (" << spans.size() << " cues)\n";
         return spans;
@@ -851,6 +860,9 @@ int run(int argc, const char *argv[]) {
     std::vector<std::pair<int,int>> ref_spans;
     std::vector<float> ref_weights;
     double ref_coverage = 1.0;
+    // which channel mix the speech was measured from, so whisper is given that one rather than
+    // a downmix that can leave the dialogue somewhere else entirely
+    int ref_mix = -1;
 
     // MicroDVD counts frames, not time, so nothing in the file means anything
     // until we know the rate. Ask the video, it is the one the frames get
@@ -944,7 +956,7 @@ int run(int argc, const char *argv[]) {
 
         cache = use_cache ? cache_path(ref_path, audio_track) : std::filesystem::path{};
         if (!cache.empty()) say() << "Cache: " << cache.string() << '\n';
-        if (ref_spans.empty() && !cache.empty() && load_spans(cache, ref_spans, ref_weights, ref_coverage)) {
+        if (ref_spans.empty() && !cache.empty() && load_spans(cache, ref_spans, ref_weights, ref_coverage, &ref_mix)) {
             if (full_scan && ref_coverage < 1.0) {
                 ref_spans.clear();
                 ref_weights.clear();
@@ -962,7 +974,7 @@ int run(int argc, const char *argv[]) {
                 return 1;
             }
 
-            std::vector<float> profile = speech_profile(AVC, OAD, audio_stream_index, full_scan ? 0 : 30, &ref_coverage);
+            std::vector<float> profile = speech_profile(AVC, OAD, audio_stream_index, full_scan ? 0 : 30, &ref_coverage, &ref_mix);
             if (profile.empty()) {
                 std::cerr << "Got no audio out of: " << ref_path << '\n';
                 return 1;
@@ -972,13 +984,13 @@ int run(int argc, const char *argv[]) {
             ref_spans = rs;
             ref_weights = w;
 
-            if (!cache.empty()) save_spans(cache, ref_spans, ref_weights, ref_coverage);
+            if (!cache.empty()) save_spans(cache, ref_spans, ref_weights, ref_coverage, ref_mix);
         }
     }
 
     std::vector<int> words;
     if (!whisper_model.empty() && !is_subtitle(ref_path) && !ref_weights.empty()) {
-        words = heard_words(ref_path, find_audio_stream(AVC, audio_track), cache, whisper_model, whisper_lang, whisper_dtw);
+        words = heard_words(ref_path, find_audio_stream(AVC, audio_track), cache, whisper_model, whisper_lang, whisper_dtw, ref_mix);
         if (words.size() < 50) {
             say() << "Whisper heard " << words.size() << " words, too few to go on, using all the speech\n";
             words.clear();
@@ -1016,13 +1028,13 @@ int run(int argc, const char *argv[]) {
     // a cache written by a version that only sampled part of the film. listen to the rest of it, it costs seconds now
     if (OAD && ref_coverage < 1.0) {
         say() << "The saved profile only covers part of the film, listening to the rest\n";
-        std::vector<float> profile = speech_profile(AVC, OAD, audio_stream_index, 0, &ref_coverage);
+        std::vector<float> profile = speech_profile(AVC, OAD, audio_stream_index, 0, &ref_coverage, &ref_mix);
 
         auto [rs2, w2] = reference_spans(profile);
         ref_spans = rs2;
         ref_weights = w2;
 
-        if (!cache.empty()) save_spans(cache, ref_spans, ref_weights, ref_coverage);
+        if (!cache.empty()) save_spans(cache, ref_spans, ref_weights, ref_coverage, ref_mix);
         if (!words.empty()) keep_spoken(ref_spans, ref_weights, words);
         if (silero_open()) lead_in(ref_spans);
         align_setup(ref_spans, ref_weights);
