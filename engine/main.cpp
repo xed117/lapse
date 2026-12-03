@@ -338,6 +338,25 @@ static const int AGREE_MS = 400;
 
 static const int MIN_AGREEING = 3;
 
+// How many slices to check the file in. A slice has to carry enough of its own
+// weight to be judged on: onset_z and the slice baseline both give up below
+// eight cues, and the numbers only settle somewhere near a hundred, which is
+// the sort of stretch that holds a hundred and fifty lines of an ordinary film.
+// So the count follows the length of the file instead of being fixed. Eight was
+// the sweet spot for a two hour film; held at eight, a three hour film gets
+// twenty five minute slices, which is wide enough to swallow the two minute cut
+// the slices exist to notice.
+static const int SLICE_CUES = 120;
+static const int MIN_SLICES = 8;
+static const int MAX_SLICES = 32;
+
+static int slice_count(size_t cues) {
+    int n = (int)(cues / SLICE_CUES);
+    if (n < MIN_SLICES) n = MIN_SLICES;
+    if (n > MAX_SLICES) n = MAX_SLICES;
+    return n;
+}
+
 enum class Verdict { Solid, Unsure, Nothing };
 
 
@@ -1023,7 +1042,7 @@ int run(int argc, const char *argv[]) {
     chapter_hints(AVC ? chapter_marks(AVC) : std::vector<int>());
     if (AVC && AVC->nb_chapters > 1) say() << "Reading " << AVC->nb_chapters << " chapters as places the film may have been cut\n";
 
-    std::vector<Chunk> slices = chunk_offsets(spans, ref_spans, ref_weights, 8, ref_coverage);
+    std::vector<Chunk> slices = chunk_offsets(spans, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
 
     // a cache written by a version that only sampled part of the film. listen to the rest of it, it costs seconds now
     if (OAD && ref_coverage < 1.0) {
@@ -1038,7 +1057,7 @@ int run(int argc, const char *argv[]) {
         if (!words.empty()) keep_spoken(ref_spans, ref_weights, words);
         if (silero_open()) lead_in(ref_spans);
         align_setup(ref_spans, ref_weights);
-        slices = chunk_offsets(spans, ref_spans, ref_weights, 8, ref_coverage);
+        slices = chunk_offsets(spans, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
         card.coverage = ref_coverage;
     }
 
@@ -1205,7 +1224,7 @@ int run(int argc, const char *argv[]) {
         card.confidence = confidence;
         card.margin = 1.0;
         card.sigma = sigma;
-        std::vector<Chunk> after = chunk_offsets(stretch(spans, 1.0 + slope), ref_spans, ref_weights, 8, ref_coverage);
+        std::vector<Chunk> after = chunk_offsets(stretch(spans, 1.0 + slope), ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
         std::vector<double> want(after.size(), intercept * 1000.0);
         card.agreement = agreement_of(after, want);
         return save_ols(slope, intercept, judge(sigma, 1.0, agree_count(after, want)));
@@ -1397,7 +1416,7 @@ int run(int argc, const char *argv[]) {
             card.sigma = sigma2;
 
 
-            std::vector<Chunk> after = chunk_offsets(scaled, ref_spans, ref_weights, 8, ref_coverage);
+            std::vector<Chunk> after = chunk_offsets(scaled, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
             std::vector<double> want(after.size(), shift);
             int backing = agree_count(after, want);
             card.agreement = after.empty() ? 0.0 : (double)backing / after.size();
