@@ -308,7 +308,9 @@ whisper.cpp is not included. LAPSE runs `whisper-cli` from the `PATH`, or wherev
 ./lapse video.mkv subtitles.srt --whisper ~/models/ggml-base.en.bin --dtw base.en
 ```
 
-The timing of each line still comes from the speech detector. Whisper only decides which speech counts, so a good answer does not move. It stands out more on a busy soundtrack: with music under the speech at the same level, sigma went from 18 to 19. It is off unless you ask for it, and when `whisper-cli` cannot be found or hears fewer than 50 words, LAPSE says so and uses all the speech.
+The timing of each line still comes from the speech detector. Whisper only decides which speech counts, so a good answer does not move. It stands out more on a busy soundtrack: with music under the speech at the same level, sigma went from 18 to 19. It is off unless you ask for it.
+
+Whisper is a filter, and a filter that throws away too much does more harm than no filter at all, so LAPSE backs off when a hearing looks thin rather than trusting it. It wants at least one word for every two subtitle cues, and the words have to land on at least a third of the stretches of speech the detector found. When a film has hundreds of cues but whisper only hears a handful of words, or the words line up with hardly any of the speech, LAPSE says so and goes on with all of the speech it measured itself, exactly as if `--whisper` had not been given. A hearing too thin to trust is never written to the cache either, so the next run gets another try.
 
 ### Snapping to picture cuts
 

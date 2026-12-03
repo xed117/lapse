@@ -288,25 +288,33 @@ static bool looks_like_language(const std::string& s) {
     return true;
 }
 
-static std::vector<int> heard_words(const std::string& video, int stream, const std::filesystem::path& cache, const std::string& model, const std::optional<std::string>& lang, const std::optional<std::string>& dtw, int mix) {
+static std::vector<int> heard_words(const std::string& video, int stream, const std::filesystem::path& cache, const std::string& model, const std::optional<std::string>& lang, const std::optional<std::string>& dtw, int mix, size_t least) {
     // The language changes which words whisper hears and dtw the timestamps it gives them, so both join the cache key.
     // The mix does too, since the same film heard through the centre channel rather than the
     // downmix is a different set of words, and it has to be the set the speech was measured from
+    // The v2 tag is the word filter. It used to judge words with ASCII-only isalnum and threw away every
+    // non-Latin one, so a cache file written before that fix holds a mangled transcription rather than
+    // what whisper hears. It is a different measurement now, and must not be read back.
     std::filesystem::path saved = cache.empty() ? cache : std::filesystem::path(cache.string() + "." + std::filesystem::path(model).stem().string() +
         (lang && !lang->empty() ? "." + *lang : std::string()) + (dtw && !dtw->empty() ? "." + *dtw : std::string()) +
-        ".mix" + std::to_string(mix) + ".words");
+        ".mix" + std::to_string(mix) + ".v2.words");
     std::vector<int> words;
     std::ifstream in(saved);
     int w;
     while (in >> w) words.push_back(w);
-    if (!words.empty()) return words;
+    if (words.size() >= least) return words;
 
     std::error_code ec;
     std::string wav = (std::filesystem::temp_directory_path() / ("lapse-" + std::to_string(std::hash<std::string>()(video)) + ".wav")).string();
     if (audio_to_wav(video.c_str(), stream, wav, mix)) words = spoken_words(wav, model, lang, dtw);
     std::filesystem::remove(wav, ec);
 
-    if (!saved.empty() && !words.empty()) {
+    // A transcription this thin is a failure, not a result. Writing it out would reuse it on every run
+    // from then on and never let a better hearing happen. Returning nothing makes the caller fall back
+    // to the speech it measured itself, which is the answer it would have given without whisper.
+    if (words.size() < least) return {};
+
+    if (!saved.empty()) {
         std::ofstream out(saved);
         for (int at : words) out << at << '\n';
         out.close();
@@ -315,7 +323,10 @@ static std::vector<int> heard_words(const std::string& video, int stream, const 
     return words;
 }
 
-static void keep_spoken(std::vector<std::pair<int,int>>& spans, std::vector<float>& weights, const std::vector<int>& words) {
+// True when enough of the speech was backed by a word for the filter to be worth keeping. When it is
+// not, spans and weights are left exactly as they were, so a thin or mistimed transcription cannot
+// leave the reference as a handful of fragments for the alignment to line the cues up against.
+static bool keep_spoken(std::vector<std::pair<int,int>>& spans, std::vector<float>& weights, const std::vector<int>& words) {
     std::vector<std::pair<int,int>> kept;
     std::vector<float> kept_weights;
     for (size_t i = 0; i < spans.size(); i++) {
@@ -324,9 +335,15 @@ static void keep_spoken(std::vector<std::pair<int,int>>& spans, std::vector<floa
         kept.push_back(spans[i]);
         if (i < weights.size()) kept_weights.push_back(weights[i]);
     }
+    double frac = spans.empty() ? 0.0 : (double)kept.size() / spans.size();
     say() << "Whisper heard " << words.size() << " words, " << kept.size() << " of " << spans.size() << " stretches of speech had some\n";
+    if (frac < 0.35) {
+        say() << "Whisper only backed " << (int)(frac * 100) << "% of the speech, keeping all of it\n";
+        return false;
+    }
     spans = kept;
     weights = kept_weights;
+    return true;
 }
 
 static double sure_sigma = SURE_SIGMA;
@@ -1009,12 +1026,18 @@ int run(int argc, const char *argv[]) {
 
     std::vector<int> words;
     if (!whisper_model.empty() && !is_subtitle(ref_path) && !ref_weights.empty()) {
-        words = heard_words(ref_path, find_audio_stream(AVC, audio_track), cache, whisper_model, whisper_lang, whisper_dtw, ref_mix);
-        if (words.size() < 50) {
-            say() << "Whisper heard " << words.size() << " words, too few to go on, using all the speech\n";
+        // The floor follows the size of the subtitle file rather than being a fixed count. A film with
+        // eight hundred and fifty cues should have well over a thousand words in it, and a hearing that
+        // came back with a few hundred of them heard something wrong, so it is rejected outright and
+        // all of the speech we measured ourselves is kept. heard_words will not cache a rejection.
+        size_t min_words = std::max<size_t>(50, ref_spans.size() / 2);
+        words = heard_words(ref_path, find_audio_stream(AVC, audio_track), cache, whisper_model, whisper_lang, whisper_dtw, ref_mix, min_words);
+        if (words.size() < min_words) {
+            say() << "Whisper heard " << words.size() << " words, too few for " << ref_spans.size()
+                  << " stretches of speech, using all of it\n";
             words.clear();
-        } else {
-            keep_spoken(ref_spans, ref_weights, words);
+        } else if (!keep_spoken(ref_spans, ref_weights, words)) {
+            words.clear();
         }
     }
 
@@ -1054,7 +1077,8 @@ int run(int argc, const char *argv[]) {
         ref_weights = w2;
 
         if (!cache.empty()) save_spans(cache, ref_spans, ref_weights, ref_coverage, ref_mix);
-        if (!words.empty()) keep_spoken(ref_spans, ref_weights, words);
+        // the second pass covers the whole film, so the floor moves with its new span count
+        if (!words.empty() && !keep_spoken(ref_spans, ref_weights, words)) words.clear();
         if (silero_open()) lead_in(ref_spans);
         align_setup(ref_spans, ref_weights);
         slices = chunk_offsets(spans, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);

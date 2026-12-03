@@ -92,26 +92,37 @@ std::vector<int> spoken_words(const std::string& wav, const std::string& model, 
     // we ran whisper-cli, and never let a lookup cross into the token that follows.
     std::vector<int> words;
     size_t at = 0;
+    size_t prev_end = 0;
     while ((at = json.find("\"text\": \"", at)) != std::string::npos) {
+        size_t text_at = at;
         at += 9;
         size_t end = json.find('"', at);
         std::string text = json.substr(at, end - at);
         size_t stop = json.find("\"text\": \"", end);
         if (stop == std::string::npos) stop = json.size();
 
+        // isalnum is C-locale ASCII-only: every byte of a UTF-8 CJK, Cyrillic or
+        // Arabic character is >= 0x80 and would be judged "not a word", silently
+        // dropping an entire non-Latin transcription. Treat any such high byte as
+        // word text so a language-agnostic engine keeps words in any language.
         bool word = text.rfind("[_", 0) != 0 && text.rfind("<|", 0) != 0 &&
-                    std::any_of(text.begin(), text.end(), [](char c) { return isalnum((unsigned char)c); });
-        if (!word) continue;
+                    std::any_of(text.begin(), text.end(), [](unsigned char c) { return isalnum(c) || c >= 0x80; });
+        if (!word) { prev_end = end; continue; }
 
         if (dtw_on) {
             long centis = json_number(json, "\"t_dtw\": ", end, stop);
             if (centis >= 0) words.push_back((int)(centis * 10));
         } else {
-            size_t offsets = json.find("\"offsets\"", end);
-            if (offsets == std::string::npos || offsets >= stop) continue;
-            long millis = json_number(json, "\"from\": ", offsets, stop);
+            // -ojf writes a segment's offsets ahead of its text, so the token's own moment lies backwards
+            // from it. Searching forwards instead lands on the offsets of the token that follows, which
+            // shifts every word by a whole segment and drops the last one off the end.
+            size_t offsets = json.rfind("\"offsets\"", text_at);
+            if (offsets != std::string::npos && offsets < prev_end) offsets = std::string::npos;
+            if (offsets == std::string::npos) { prev_end = end; continue; }
+            long millis = json_number(json, "\"from\": ", offsets, text_at);
             if (millis >= 0) words.push_back((int)millis);
         }
+        prev_end = end;
     }
     std::sort(words.begin(), words.end());
     return words;
