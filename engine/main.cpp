@@ -519,6 +519,7 @@ struct Report {
     int ignored = 0;
     int parts = 1;
     int snapped = 0;
+    int slices = 0;
     bool written = false;
     bool unchanged = false;
     std::string verdict = "nothing";
@@ -556,6 +557,7 @@ static void report(const Report& r) {
             for (size_t i = 0; i < r.offsets.size(); i++) say() << (i ? "," : "") << r.offsets[i];
         }
         if (r.snapped) say() << " snapped=" << r.snapped;
+        if (r.slices) say() << " slices=" << r.slices;
         say() << " sigma=" << r.sigma << " agree=" << r.agreement << " confidence=" << r.confidence;
         say() << " [" << r.verdict << "]";
         if (!r.written) say() << " NOT WRITTEN (" << r.why << ")";
@@ -579,6 +581,7 @@ static void report(const Report& r) {
               << ",\"ignored_cues\":" << r.ignored
               << ",\"parts\":" << r.parts
               << ",\"snapped\":" << r.snapped
+              << ",\"slices\":" << r.slices
               << ",\"written\":" << (r.written ? "true" : "false")
               << ",\"unchanged\":" << (r.unchanged ? "true" : "false");
     if (!r.why.empty()) std::cout << ",\"why\":\"" << escaped(r.why) << "\"";
@@ -1066,6 +1069,8 @@ int run(int argc, const char *argv[]) {
     if (AVC && AVC->nb_chapters > 1) say() << "Reading " << AVC->nb_chapters << " chapters as places the film may have been cut\n";
 
     std::vector<Chunk> slices = chunk_offsets(spans, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
+    card.slices = (int)slices.size();
+    if (!slices.empty()) say() << "Checking the file in " << slices.size() << " slices\n";
 
     // a cache written by a version that only sampled part of the film. listen to the rest of it, it costs seconds now
     if (OAD && ref_coverage < 1.0) {
@@ -1082,6 +1087,7 @@ int run(int argc, const char *argv[]) {
         if (silero_open()) lead_in(ref_spans);
         align_setup(ref_spans, ref_weights);
         slices = chunk_offsets(spans, ref_spans, ref_weights, slice_count(spans.size()), ref_coverage);
+        card.slices = (int)slices.size();
         card.coverage = ref_coverage;
     }
 

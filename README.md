@@ -264,6 +264,7 @@ Set `LAPSE_PROGRESS=1` to get the progress lines on stderr as well, such as `Lis
 | `sigma` | How far the answer stands out from the noise. This is the number the verdict uses |
 | `confidence`, `margin` | How much of the subtitle landed on speech, and how far ahead of the next best answer it is |
 | `agreement` | The share of the slices that agree with the answer |
+| `slices` | How many slices the file was checked in, which grows with the number of lines |
 | `coverage` | How much of the film was listened to |
 | `cues`, `ignored_cues` | How many lines the file has, and how many were left out of the measuring |
 | `parts`, `splits`, `offsets` | How many parts the file ended up in, the line each new part starts at, counting from 0 in file order, and the offset each part got |
