@@ -16,7 +16,7 @@
 set -e
 
 PREFIX=${1:?usage: build-ffmpeg.sh <prefix>}
-VERSION=${FFMPEG_VERSION:-7.1}
+VERSION=${FFMPEG_VERSION:-9.1}
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT

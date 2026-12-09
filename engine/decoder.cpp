@@ -722,7 +722,9 @@ static SwrContext* open_mix(const AVChannelLayout* layout, int in_format, int in
     if (kind != 1) {
         for (int i = 0; i < used; i++)
             if (picked[i] < 0 || picked[i] >= in.nb_channels) return nullptr;
-        // only the count, or FFmpeg 5 warns that the layout does not match the channels used
+        // only the count: swr_init replaces an input layout whose channel count differs
+        // from the used layout with the used one, so naming the channels here would be
+        // overridden before the mapping below ever gets looked at
         in.order = AV_CHANNEL_ORDER_UNSPEC;
         in.u.mask = 0;
     }
@@ -747,9 +749,11 @@ static SwrContext* open_mix(const AVChannelLayout* layout, int in_format, int in
         std::vector<int> map(in.nb_channels, -1);
         for (int i = 0; i < used; i++) map[i] = picked[i];
 
-        // uch is what FFmpeg 5 calls uchl
-        bool set = av_opt_set_chlayout(swr, "uchl", &wanted, 0) >= 0 || av_opt_set_int(swr, "uch", used, 0) >= 0;
-        if (!set || swr_set_channel_mapping(swr, map.data()) < 0 || swr_set_matrix(swr, matrix.data(), in.nb_channels) < 0) {
+        // uchl names the used layout, the subset of input channels that survives the
+        // mapping; 9.x only has the layout form, the int spelling older builds kept is
+        // gone and the option table rejects the unknown key outright
+        if (av_opt_set_chlayout(swr, "uchl", &wanted, 0) < 0 || swr_set_channel_mapping(swr, map.data()) < 0 ||
+            swr_set_matrix(swr, matrix.data(), in.nb_channels) < 0) {
             swr_free(&swr);
             return nullptr;
         }
